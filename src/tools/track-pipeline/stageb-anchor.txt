@@ -1,0 +1,234 @@
+// registration: (1) smooth anchor-field shift of the centreline onto the actual
+// asphalt ribbon, (2) local snap-to-asphalt within +-18m.
+// Rationale (Sandown 2026-12-23, measured from annotated site crops): the OSM raceway
+// way is displaced from the ribbon by a smoothly-varying field along the lap — about
+// -30m (west) on the pit straight, +29m on the south straight, +44..+84m on the eastern
+// side, -17..-25m at the NE/NW corners (signed along the left-of-travel normal).
+// Public-road control scans showed OSM roads align to imagery within ~3m, so this is a
+// raceway-way displacement, not an imagery shift. Global affine/chamfer and per-point
+// band centring both fail here because parallel bands (tan gallop, service roads, pond)
+// pass the standard classifier and merge with the ribbon band at several sites; anchoring
+// to visually-identified ribbon positions at measured sites, then snapping locally, is robust.
+const REG_ANCHORS = [[0, -30], [400, -30], [700, 0], [1000, 29], [1400, 44], [1800, 75], [2200, 84], [2600, -17], [3000, -25], [3154, -30]];
+let regOffset = { x: 0, y: 0 };
+let regScore = null;
+let regAffine = { dx: 0, dy: 0, rotDeg: 0, scale: 1, rmsHitM: null, missFrac: null, snapApplied: false, mode: "anchor-field+snap", anchors: REG_ANCHORS };
+let snapStats = null;
+function pxBrightAt(px, py) {
+  const x = Math.round(px), y = Math.round(py);
+  if (x < 0 || y < 0 || x >= stitchW || y >= stitchH) return null;
+  const i = (y * stitchW + x) * 4;
+  return (imgData[i] + imgData[i + 1] + imgData[i + 2]) / 3;
+}
+function scanBandsPx(cxPx, cyPx, nxPx, nyPx, halfPx, minRunPx) {
+  const runs = [];
+  let cur = null;
+  for (let d = -halfPx; d <= halfPx; d++) {
+    const px = cxPx + nxPx * d, py = cyPx + nyPx * d;
+    const on = classifyPx(px, py);
+    if (on) {
+      if (!cur) cur = { from: d, to: d, bsum: 0, bn: 0 };
+      cur.to = d;
+      const br = pxBrightAt(px, py);
+      if (br != null) { cur.bsum += br; cur.bn++; }
+    } else if (cur) { runs.push(cur); cur = null; }
+  }
+  if (cur) runs.push(cur);
+  const outB = [];
+  for (const r of runs) {
+    const w = r.to - r.from + 1;
+    if (w >= minRunPx) outB.push({ from: r.from, to: r.to, c: (r.from + r.to) / 2, w: w, bright: r.bn ? r.bsum / r.bn : 999 });
+  }
+  return outB;
+}
+function applyOffset(pts, dx, dy) { return pts.map(function (p) { return { x: p.x + dx, y: p.y + dy }; }); }
+function cumOf(pts) {
+  const cum = [0];
+  for (let i = 1; i <= pts.length; i++) {
+    const p = pts[i - 1], q = pts[i % pts.length];
+    cum.push(cum[i - 1] + Math.hypot(q.x - p.x, q.y - p.y));
+  }
+  return cum;
+}
+let sigma5F = sigma5;
+let sigma20F = sigma20;
+let metresRawF = metresRaw;
+if (!REG_OFFSET_OVERRIDE) {
+  // --- anchor field on sigma5 (1m), gaussian-smoothed --- 
+  const N0 = sigma5.length;
+  const cum0 = cumOf(sigma5);
+  const total0 = cum0[N0];
+  function anchorOffAtS(s) {
+    let ss = s % total0; if (ss < 0) ss += total0;
+    // anchors use the same s basis (total ~3154); scale if traced length differs
+    const sa = ss * (REG_ANCHORS[REG_ANCHORS.length - 1][0] / total0);
+    for (let k = 0; k < REG_ANCHORS.length - 1; k++) {
+      const s1 = REG_ANCHORS[k][0], s2 = REG_ANCHORS[k + 1][0];
+      if (sa >= s1 && sa <= s2) {
+        const f = s2 > s1 ? (sa - s1) / (s2 - s1) : 0;
+        return REG_ANCHORS[k][1] * (1 - f) + REG_ANCHORS[k + 1][1] * f;
+      }
+    }
+    return REG_ANCHORS[0][1];
+  }
+  const anchorField = new Array(N0);
+  for (let i = 0; i < N0; i++) anchorField[i] = anchorOffAtS(cum0[i]);
+  // gaussian smooth sigma 60m circular (kernel radius 180)
+  const KR0 = 180, SG0 = 60;
+  const kern0 = [];
+  let ksum0 = 0;
+  for (let k = -KR0; k <= KR0; k++) { const w = Math.exp(-(k * k) / (2 * SG0 * SG0)); kern0.push(w); ksum0 += w; }
+  const anchorSm = new Array(N0).fill(0);
+  for (let i = 0; i < N0; i++) {
+    let acc2 = 0;
+    for (let k = -KR0; k <= KR0; k++) acc2 += anchorField[((i + k) % N0 + N0) % N0] * kern0[k + KR0];
+    anchorSm[i] = acc2 / ksum0;
+  }
+  function tangentAtS0(s) {
+    let ss = s % total0; if (ss < 0) ss += total0;
+    function idxAt(x) {
+      let lo = 0, hi = N0;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (cum0[Math.min(mid, N0)] <= x) lo = mid; else hi = mid - 1;
+      }
+      return Math.min(lo, N0 - 1);
+    }
+    const a = sigma5[idxAt(Math.max(0, ss - 3))];
+    const b = sigma5[(idxAt(Math.min(total0, ss + 3)) + 1) % N0];
+    let tx = b.x - a.x, ty = b.y - a.y;
+    const tl = Math.hypot(tx, ty) || 1;
+    return { x: tx / tl, y: ty / tl };
+  }
+  function offAnchorAtS(s) {
+    let ss = s % total0; if (ss < 0) ss += total0;
+    const i0 = Math.min(N0 - 1, Math.floor(ss));
+    const i1 = (i0 + 1) % N0;
+    const f = ss - Math.floor(ss);
+    return anchorSm[i0] * (1 - f) + anchorSm[i1] * f;
+  }
+  function shiftedByAnchor(pts) {
+    const cum = cumOf(pts);
+    const tot = cum[pts.length];
+    const ratio = total0 / Math.max(1e-9, tot);
+    return pts.map(function (p, i) {
+      const s = cum[i] * ratio;
+      const t = tangentAtS0(s);
+      const o = offAnchorAtS(s);
+      return { x: p.x + (-t.y) * o, y: p.y + t.x * o };
+    });
+  }
+  sigma5F = shiftedByAnchor(sigma5);
+  sigma20F = shiftedByAnchor(sigma20);
+  metresRawF = shiftedByAnchor(metresRaw);
+  // light resmooth of sigma5F after the big shift (keep 1m spacing)
+  sigma5F = resampleClosed(smoothClosed(resampleClosed(sigma5F, 1), 2), 1);
+  // --- local snap within +-18m on shifted sigma5F ---
+  const N5 = sigma5F.length;
+  const rawOff = new Array(N5).fill(null);
+  for (let i = 0; i < N5; i++) {
+    const a = sigma5F[(i - 5 + N5) % N5], b = sigma5F[(i + 5) % N5];
+    let tx = b.x - a.x, ty = b.y - a.y;
+    const tl = Math.hypot(tx, ty) || 1; tx /= tl; ty /= tl;
+    const g = pxOfXY(sigma5F[i]);
+    const bandsPx = scanBandsPx(g.x, g.y, -ty, -tx, 20, 5);
+    let bestC = null;
+    for (const bd of bandsPx) {
+      const wM = bd.w * mpp;
+      if (wM < 6 || wM > 26 || bd.bright > 105) continue;
+      const cM = bd.c * mpp;
+      if (bestC == null || Math.abs(cM) < Math.abs(bestC)) bestC = cM;
+    }
+    if (bestC != null) rawOff[i] = bestC;
+  }
+  const off = rawOff.slice();
+  let validCount = 0;
+  for (let i = 0; i < N5; i++) if (off[i] != null) validCount++;
+  if (validCount > 0) {
+    for (let i = 0; i < N5; i++) {
+      if (off[i] != null) continue;
+      let dBack = 1, dFwd = 1;
+      while (off[(i - dBack + N5 * 2) % N5] == null && dBack < N5) dBack++;
+      while (off[(i + dFwd) % N5] == null && dFwd < N5) dFwd++;
+      const vB = off[(i - dBack + N5 * 2) % N5], vF = off[(i + dFwd) % N5];
+      off[i] = (vB * dFwd + vF * dBack) / (dBack + dFwd);
+    }
+    const med = new Array(N5);
+    for (let i = 0; i < N5; i++) {
+      const win = [];
+      for (let k = -10; k <= 10; k++) win.push(off[(i + k + N5 * 2) % N5]);
+      win.sort(function (p, q) { return p - q; });
+      med[i] = win[10];
+    }
+    const KR = 45, SG = 15;
+    const kern = [];
+    let ksum = 0;
+    for (let k = -KR; k <= KR; k++) { const w = Math.exp(-(k * k) / (2 * SG * SG)); kern.push(w); ksum += w; }
+    const off1m = new Array(N5).fill(0);
+    for (let i = 0; i < N5; i++) {
+      let acc2 = 0;
+      for (let k = -KR; k <= KR; k++) acc2 += med[(i + k + N5 * 2) % N5] * kern[k + KR];
+      off1m[i] = clamp(acc2 / ksum, -18, 18);
+    }
+    const cum5 = cumOf(sigma5F);
+    const total5 = cum5[N5];
+    function segIdxAtS(s) {
+      let lo = 0, hi = N5;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (cum5[Math.min(mid, N5)] <= s) lo = mid; else hi = mid - 1;
+      }
+      return Math.min(lo, N5 - 1);
+    }
+    function offAtS(s) {
+      let ss = s % total5; if (ss < 0) ss += total5;
+      const i0 = segIdxAtS(ss);
+      const i1 = (i0 + 1) % N5;
+      const segLen = Math.max(1e-9, cum5[i0 + 1] - cum5[i0]);
+      const f = clamp((ss - cum5[i0]) / segLen, 0, 1);
+      return off1m[i0] * (1 - f) + off1m[i1] * f;
+    }
+    function tangentAtS(s) {
+      let ss = s % total5; if (ss < 0) ss += total5;
+      const i0 = segIdxAtS(Math.max(0, ss - 3));
+      const i1 = segIdxAtS(Math.min(total5, ss + 3));
+      const a = sigma5F[i0], b = sigma5F[(i1 + 1) % N5];
+      let tx = b.x - a.x, ty = b.y - a.y;
+      const tl2 = Math.hypot(tx, ty) || 1;
+      return { x: tx / tl2, y: ty / tl2 };
+    }
+    function snappedByS(pts) {
+      const cum = cumOf(pts);
+      const tot = cum[pts.length];
+      const ratio = total5 / Math.max(1e-9, tot);
+      return pts.map(function (p, i) {
+        const s = cum[i] * ratio;
+        const t = tangentAtS(s);
+        const o = offAtS(s);
+        return { x: p.x + (-t.y) * o, y: p.y + t.x * o };
+      });
+    }
+    const sigma5Snap = snappedByS(sigma5F);
+    sigma20F = snappedByS(sigma20F);
+    metresRawF = snappedByS(metresRawF);
+    sigma5F = resampleClosed(smoothClosed(resampleClosed(sigma5Snap, 1), 2), 1);
+    let sumAbs = 0, maxAbs = 0;
+    for (const v of off1m) { sumAbs += Math.abs(v); if (Math.abs(v) > maxAbs) maxAbs = Math.abs(v); }
+    snapStats = { medianAbsM: r2(sumAbs / N5), maxAbsM: r2(maxAbs), nullFrac: r3(1 - validCount / N5) };
+  } else {
+    snapStats = { medianAbsM: null, maxAbsM: null, nullFrac: 1 };
+  }
+  regAffine = { dx: 0, dy: 0, rotDeg: 0, scale: 1, rmsHitM: null, missFrac: snapStats ? snapStats.nullFrac : null, snapApplied: true, mode: "anchor-field+snap", anchors: REG_ANCHORS };
+  regOffset = { x: 0, y: 0 };
+  regScore = { rms: snapStats && snapStats.medianAbsM != null ? snapStats.medianAbsM : 99, score: 0, cnt: N5, miss: 0 };
+} else {
+  sigma5F = applyOffset(sigma5, REG_OFFSET_OVERRIDE.x, REG_OFFSET_OVERRIDE.y);
+  sigma20F = applyOffset(sigma20, REG_OFFSET_OVERRIDE.x, REG_OFFSET_OVERRIDE.y);
+  metresRawF = applyOffset(metresRaw, REG_OFFSET_OVERRIDE.x, REG_OFFSET_OVERRIDE.y);
+  regOffset = { x: REG_OFFSET_OVERRIDE.x, y: REG_OFFSET_OVERRIDE.y };
+  regAffine = { dx: REG_OFFSET_OVERRIDE.x, dy: REG_OFFSET_OVERRIDE.y, rotDeg: 0, scale: 1, rmsHitM: null, missFrac: null, snapApplied: false, mode: "override", anchors: REG_ANCHORS };
+  snapStats = null;
+}
+const sigma5LLF = sigma5F.map(toLL);
+const latlonF = metresRawF.map(toLL);
+const frameRT3 = { lat0: Math.round(lat0 * 1e7) / 1e7, lon0: Math.round(lon0 * 1e7) / 1e7, kx: Math.round(KX), ky: Math.round(KY) };

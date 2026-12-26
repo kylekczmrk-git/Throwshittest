@@ -1,0 +1,7 @@
+  const RACE3_TRACKS = [
+    ["oulton-park", "Oulton Park International"],
+    ["brands-hatch", "Brands Hatch"],
+    ["canadian-tire-motorsport-park", "Canadian Tire Motorsport Park"],
+    ["cadwell-park", "Cadwell Park"],
+    ["aintree-motor-racing-circuit", "Aintree Motor Racing Circuit"],
+    ["anglesey-circuit", "Anglesey Circuit"],

@@ -1,0 +1,4 @@
+# Rename to: .gitignore (when creating the GitHub repo — dotfile paths are
+# not allowed in the Perchance workspace src/ store).
+node_modules/
+generator/node_modules/

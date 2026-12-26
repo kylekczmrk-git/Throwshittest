@@ -1,0 +1,6 @@
+  // dark glass bands, brick base), pit-straight/aerial photos (pale garage cladding, roller
+  // doors, grey flat roofs), Cheshire brick cottage (steep slate pitched roof).
+  const R3_TEXTURE_TRACKS = new Set(["oulton-park", "brands-hatch", "canadian-tire-motorsport-park"]); // tracks with photo-informed facade textures + pitched roofs (see src/make-3d-readme.md)
+  const R3_BLDG_TEX = {};
+  function r3BldgTex(kind) {
+    if (R3_BLDG_TEX[kind] !== undefined) return R3_BLDG_TEX[kind];

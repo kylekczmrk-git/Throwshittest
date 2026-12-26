@@ -1,0 +1,10 @@
+{
+  "name": "car-model-generator",
+  "private": true,
+  "type": "module",
+  "description": "Generates per-car loft spec files (models/auto<ref>.js) from the roster data, plus headless preview contact sheets.",
+  "scripts": {
+    "generate": "node generate.mjs",
+    "preview": "node preview.mjs"
+  }
+}

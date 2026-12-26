@@ -1,0 +1,206 @@
+// registration: affine fit (translation+rotation+scale) of the centreline to imagery
+// asphalt bands, then a local snap-to-asphalt pass. Rationale (Sandown 2026-12-23):
+// OSM raceway ways can sit 30-55m off the actual ribbon while public roads align to
+// imagery within ~3m, so the centreline must be registered TO the imagery (as the
+// original programme's refinedAffine stage did), not assumed coincident with it.
+let regOffset = { x: 0, y: 0 };
+let regScore = null;
+let regAffine = { dx: 0, dy: 0, rotDeg: 0, scale: 1, rmsHitM: null, missFrac: null, snapApplied: false };
+let snapStats = null;
+function scanBandsPx(cxPx, cyPx, nxPx, nyPx, halfPx, minRunPx) {
+  const runs = [];
+  let cur = null;
+  for (let d = -halfPx; d <= halfPx; d++) {
+    const on = classifyPx(cxPx + nxPx * d, cyPx + nyPx * d);
+    if (on) { if (!cur) cur = { from: d, to: d }; cur.to = d; }
+    else if (cur) { runs.push(cur); cur = null; }
+  }
+  if (cur) runs.push(cur);
+  const outB = [];
+  for (const r of runs) {
+    const w = r.to - r.from + 1;
+    if (w >= minRunPx) outB.push({ from: r.from, to: r.to, c: (r.from + r.to) / 2, w: w });
+  }
+  return outB;
+}
+function applyAffine(pt, P) {
+  const th = P.rotDeg * D2R, cs = Math.cos(th), sn = Math.sin(th);
+  return { x: P.scale * (pt.x * cs - pt.y * sn) + P.dx, y: P.scale * (pt.x * sn + pt.y * cs) + P.dy };
+}
+function applyAffineAll(pts, P) { return pts.map(function (p) { return applyAffine(p, P); }); }
+function applyOffset(pts, dx, dy) { return pts.map(function (p) { return { x: p.x + dx, y: p.y + dy }; }); }
+{
+  // precompute samples every 10m on the unregistered sigma5 (px + tangent)
+  const samples = [];
+  for (let i = 0; i < sigma5.length; i += 10) {
+    const a = sigma5[(i - 5 + sigma5.length) % sigma5.length], b = sigma5[(i + 5) % sigma5.length];
+    let tx = b.x - a.x, ty = b.y - a.y;
+    const tl = Math.hypot(tx, ty) || 1; tx /= tl; ty /= tl;
+    const g = pxOfXY(sigma5[i]);
+    samples.push({ x: sigma5[i].x, y: sigma5[i].y, px: g.x, py: g.y, tx: tx, ty: ty });
+  }
+  function scoreAffine(P) {
+    const th = P.rotDeg * D2R, cs = Math.cos(th), sn = Math.sin(th);
+    let sumSq = 0, miss = 0;
+    for (const s of samples) {
+      const X = P.scale * (s.x * cs - s.y * sn) + P.dx;
+      const Y = P.scale * (s.x * sn + s.y * cs) + P.dy;
+      const px = s.px + (X - s.x) / mpp;
+      const py = s.py - (Y - s.y) / mpp;
+      const t2x = s.tx * cs - s.ty * sn, t2y = s.tx * sn + s.ty * cs;
+      const bands = scanBandsPx(px, py, -t2y, -t2x, 64, 5);
+      let bestC = null;
+      for (const bd of bands) {
+        const wM = bd.w * mpp;
+        if (wM < 4 || wM > 45) continue;
+        if (bestC == null || Math.abs(bd.c) < Math.abs(bestC)) bestC = bd.c;
+      }
+      if (bestC == null) { miss++; sumSq += 900; }
+      else { const e = bestC * mpp; sumSq += Math.min(e * e, 900); }
+    }
+    const n = samples.length;
+    const hitSq = sumSq - miss * 900;
+    return { score: sumSq / n, rmsHit: miss < n ? Math.sqrt(Math.max(0, hitSq) / (n - miss)) : 99, miss: miss, n: n };
+  }
+  function refine(P, key, step) {
+    let bestP = P, bestS = scoreAffine(P);
+    let improved = true;
+    let guard = 0;
+    while (improved && guard++ < 60) {
+      improved = false;
+      for (const sgn of [1, -1]) {
+        const Q = { dx: bestP.dx, dy: bestP.dy, rotDeg: bestP.rotDeg, scale: bestP.scale };
+        Q[key] = bestP[key] + sgn * step;
+        if (Q.dx < -120 || Q.dx > 120 || Q.dy < -120 || Q.dy > 120) continue;
+        if (Q.rotDeg < -6 || Q.rotDeg > 6) continue;
+        if (Q.scale < 0.95 || Q.scale > 1.05) continue;
+        const s = scoreAffine(Q);
+        if (s.score < bestS.score - 1e-9) { bestP = Q; bestS = s; improved = true; }
+      }
+    }
+    return { P: bestP, S: bestS };
+  }
+  let finalP, finalS;
+  if (REG_OFFSET_OVERRIDE) {
+    finalP = { dx: REG_OFFSET_OVERRIDE.x, dy: REG_OFFSET_OVERRIDE.y, rotDeg: 0, scale: 1 };
+    finalS = scoreAffine(finalP);
+  } else {
+    let bestP = null, bestS = null;
+    for (let dy = -70; dy <= 70; dy += 10) {
+      for (let dx = -70; dx <= 70; dx += 10) {
+        const s = scoreAffine({ dx: dx, dy: dy, rotDeg: 0, scale: 1 });
+        if (!bestS || s.score < bestS.score) { bestS = s; bestP = { dx: dx, dy: dy, rotDeg: 0, scale: 1 }; }
+      }
+    }
+    let cur = { P: bestP, S: bestS };
+    cur = refine(cur.P, 'dx', 5); cur = refine(cur.P, 'dy', 5);
+    cur = refine(cur.P, 'rotDeg', 1); cur = refine(cur.P, 'rotDeg', 0.4);
+    cur = refine(cur.P, 'scale', 0.01);
+    cur = refine(cur.P, 'dx', 2); cur = refine(cur.P, 'dy', 2);
+    cur = refine(cur.P, 'dx', 1); cur = refine(cur.P, 'dy', 1);
+    cur = refine(cur.P, 'rotDeg', 0.15);
+    cur = refine(cur.P, 'scale', 0.004);
+    cur = refine(cur.P, 'dx', 0.5); cur = refine(cur.P, 'dy', 0.5);
+    finalP = cur.P; finalS = cur.S;
+  }
+  regAffine = { dx: finalP.dx, dy: finalP.dy, rotDeg: finalP.rotDeg, scale: finalP.scale, rmsHitM: r2(finalS.rmsHit), missFrac: r3(finalS.miss / finalS.n), snapApplied: false };
+  regOffset = { x: finalP.dx, y: finalP.dy };
+  regScore = { rms: finalS.rmsHit, score: finalS.score, cnt: finalS.n - finalS.miss, miss: finalS.miss };
+}
+let sigma5F = applyAffineAll(sigma5, { dx: regAffine.dx, dy: regAffine.dy, rotDeg: regAffine.rotDeg, scale: regAffine.scale });
+let sigma20F = applyAffineAll(sigma20, { dx: regAffine.dx, dy: regAffine.dy, rotDeg: regAffine.rotDeg, scale: regAffine.scale });
+let metresRawF = applyAffineAll(metresRaw, { dx: regAffine.dx, dy: regAffine.dy, rotDeg: regAffine.rotDeg, scale: regAffine.scale });
+// local snap-to-asphalt on sigma5F, offset field applied to sigma20F/metresRawF by arc length
+if (!REG_OFFSET_OVERRIDE) {
+  const N5 = sigma5F.length;
+  const rawOff = new Array(N5).fill(null);
+  for (let i = 0; i < N5; i++) {
+    const a = sigma5F[(i - 5 + N5) % N5], b = sigma5F[(i + 5) % N5];
+    let tx = b.x - a.x, ty = b.y - a.y;
+    const tl = Math.hypot(tx, ty) || 1; tx /= tl; ty /= tl;
+    const g = pxOfXY(sigma5F[i]);
+    const bands = scanBandsPx(g.x, g.y, -ty, -tx, 28, 5);
+    let bestC = null;
+    for (const bd of bands) {
+      const wM = bd.w * mpp;
+      if (wM < 4 || wM > 45) continue;
+      if (bestC == null || Math.abs(bd.c) < Math.abs(bestC)) bestC = bd.c;
+    }
+    if (bestC != null) rawOff[i] = bestC * mpp;
+  }
+  // fill nulls by circular linear interpolation between valid neighbours
+  const off = rawOff.slice();
+  let validCount = 0;
+  for (let i = 0; i < N5; i++) if (off[i] != null) validCount++;
+  if (validCount > 0) {
+    for (let i = 0; i < N5; i++) {
+      if (off[i] != null) continue;
+      let dBack = 1, dFwd = 1;
+      while (off[(i - dBack + N5 * 2) % N5] == null && dBack < N5) dBack++;
+      while (off[(i + dFwd) % N5] == null && dFwd < N5) dFwd++;
+      const vB = off[(i - dBack + N5 * 2) % N5], vF = off[(i + dFwd) % N5];
+      off[i] = (vB * dFwd + vF * dBack) / (dBack + dFwd);
+    }
+    // median filter (window 21, circular)
+    const med = new Array(N5);
+    for (let i = 0; i < N5; i++) {
+      const win = [];
+      for (let k = -10; k <= 10; k++) win.push(off[(i + k + N5) % N5]);
+      win.sort(function (p, q) { return p - q; });
+      med[i] = win[10];
+    }
+    // gaussian smooth sigma 12m (kernel radius 36, circular)
+    const KR = 36, SG = 12;
+    const kern = [];
+    let ksum = 0;
+    for (let k = -KR; k <= KR; k++) { const w = Math.exp(-(k * k) / (2 * SG * SG)); kern.push(w); ksum += w; }
+    const sm = new Array(N5).fill(0);
+    for (let i = 0; i < N5; i++) {
+      let acc2 = 0;
+      for (let k = -KR; k <= KR; k++) acc2 += med[(i + k + N5) % N5] * kern[k + KR];
+      sm[i] = acc2 / ksum;
+    }
+    for (let i = 0; i < N5; i++) sm[i] = clamp(sm[i], -26, 26);
+    function cumOf(pts) {
+      const cum = [0];
+      for (let i = 1; i <= pts.length; i++) {
+        const p = pts[i - 1], q = pts[i % pts.length];
+        cum.push(cum[i - 1] + Math.hypot(q.x - p.x, q.y - p.y));
+      }
+      return cum;
+    }
+    const cum5 = cumOf(sigma5F);
+    const total5 = cum5[N5];
+    function offAtS(s) {
+      let ss = s % total5; if (ss < 0) ss += total5;
+      const i0 = Math.floor(ss) % N5;
+      const i1 = (i0 + 1) % N5;
+      const f = ss - Math.floor(ss);
+      return sm[i0] * (1 - f) + sm[i1] * f;
+    }
+    function snapped(pts) {
+      const cum = cumOf(pts);
+      const n = pts.length;
+      return pts.map(function (p, i) {
+        const a = pts[(i - 5 + n * 2) % n], b = pts[(i + 5) % n];
+        let tx = b.x - a.x, ty = b.y - a.y;
+        const tl = Math.hypot(tx, ty) || 1; tx /= tl; ty /= tl;
+        const o = offAtS(cum[i]);
+        return { x: p.x + (-ty) * o, y: p.y + tx * o };
+      });
+    }
+    const sigma5Snap = snapped(sigma5F);
+    sigma20F = snapped(sigma20F);
+    metresRawF = snapped(metresRawF);
+    sigma5F = resampleClosed(smoothClosed(resampleClosed(sigma5Snap, 1), 2), 1);
+    let sumAbs = 0, maxAbs = 0;
+    for (const v of sm) { sumAbs += Math.abs(v); if (Math.abs(v) > maxAbs) maxAbs = Math.abs(v); }
+    snapStats = { medianAbsM: r2(sumAbs / N5), maxAbsM: r2(maxAbs), nullFrac: r3(1 - validCount / N5) };
+    regAffine.snapApplied = true;
+  } else {
+    snapStats = { medianAbsM: null, maxAbsM: null, nullFrac: 1 };
+  }
+}
+const sigma5LLF = sigma5F.map(toLL);
+const latlonF = metresRawF.map(toLL);
+const frameRT3 = { lat0: Math.round(lat0 * 1e7) / 1e7, lon0: Math.round(lon0 * 1e7) / 1e7, kx: Math.round(KX), ky: Math.round(KY) };

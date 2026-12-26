@@ -1,0 +1,3 @@
+      <label><input id="race3SatInput" type="checkbox" checked> Satellite imagery</label>
+      <label title="Prototype: OSM building footprints extruded in the tilted view (Oulton Park + Long Beach + Brands Hatch + Canadian Tire data; photo-informed facade textures on Oulton + Brands Hatch + Canadian Tire)"><input id="race3BuildingsInput" type="checkbox" disabled> 3D buildings</label>
+      <label title="Loading 3D models of the default cars (Honda NSX-R '05, Mitsubishi FTO GR '94)..."><input id="race3CarModelsInput" type="checkbox" checked disabled> 3D car models</label>

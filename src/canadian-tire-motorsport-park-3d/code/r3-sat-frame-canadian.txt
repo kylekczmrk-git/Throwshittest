@@ -1,0 +1,2 @@
+R3_SAT_FRAMES entry (line 3737):
+2.6160672,"kx":66719.713,"ky":110540.05},"brands-hatch":{"lat0":51.3567044,"lon0":0.2623837,"kx":69515.998,"ky":110540},"canadian-tire-motorsport-park":{"lat0":44.0489974,"lon0":-78.6742234,"kx":79921,"ky":111195},"cadwell-park":{"lat0":53.3089715,"lon0":-0.063896,"kx":66513.655,"ky":110540},"aintre

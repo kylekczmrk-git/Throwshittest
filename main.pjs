@@ -1,0 +1,5 @@
+// Apex Racing test harness.
+// The test is fully self-contained in index.html (Race Test simulation, Garage,
+// and Tuning pages). Full-dataset loading comes later, once the
+// simulation method is agreed.
+title = Apex Racing
