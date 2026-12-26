@@ -1,1 +1,48 @@
+name: Extract uploaded zip
 
+# One-time setup helper for phone-only installs: upload
+# car-models-pipeline.zip at the repo root (single file — no folders needed
+# from the iOS picker), and this workflow unzips it into the repo layout and
+# commits the result, deleting the zip. Safe to leave in place afterwards:
+# it does nothing unless that exact zip is present at the root.
+#
+# In the GitHub repo this file lives at .github/workflows/extract-zip.yml
+# (stored as workflows/extract-zip.yml in the Perchance workspace, where
+# dotfile paths are not allowed).
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "Test.zip"
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract pipeline zip if present
+        run: |
+          if [ ! -f Test.zip ]; then
+            echo "No car-models-pipeline.zip at repo root — nothing to do."
+            exit 0
+          fi
+          echo "Extracting car-models-pipeline 2.zip"
+          unzip -o Test.zip
+          rm -f Test.zip
+
+      - name: Commit extracted files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git commit -m "Extract uploaded car-models-pipeline.zip"
+          git push origin HEAD:${{ github.ref_name }}
